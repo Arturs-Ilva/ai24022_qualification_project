@@ -122,6 +122,9 @@ export async function importBankStatement(form: FormData) {
   if (invoiceError || !invoices) go("Neizdevās ielādēt rēķinus.");
   const { data: existing, error: paymentError } = await db.from("bank_payments")
     .select("fingerprint,invoice_id,amount").eq("company_id", companyId).eq("owner_id", user.id);
+  if (paymentError?.code === "42P01" || paymentError?.code === "PGRST205") {
+    go("Maksājumu tabula nav pieejama. Pārbaudi, vai datubāzē izpildīts bank-import.sql.");
+  }
   if (paymentError || !existing) go("Neizdevās ielādēt maksājumus.");
   const known = new Set(existing.map(x => x.fingerprint));
   const newPayments = payments.filter(x => {
