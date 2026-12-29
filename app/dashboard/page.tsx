@@ -116,7 +116,6 @@ export default async function Dashboard({ searchParams }: {
                 </section>
                 <section className="panel">
                     <h2>CSV imports</h2>
-                    <p>Kolonnas: number,customer,amount,due_date (datums YYYY-MM-DD).</p>
                     <form action={importCsv} className="row">
                         <input type="hidden" name="company_id" value={company.id} />
                         <input type="file" name="file" accept=".csv,text/csv" required />
@@ -125,13 +124,11 @@ export default async function Dashboard({ searchParams }: {
                 </section>
                 <section className="panel">
                     <h2>Bankas izraksta imports</h2>
-                    <p>Importē EUR bankas darījumus CSV vai Excel (.xlsx) formātā. Maksājumi tiek salīdzināti ar rēķinu numuriem maksājuma mērķī.</p>
                     <form action={importBankStatement} className="row">
                         <input type="hidden" name="company_id" value={company.id} />
                         <input type="file" name="file" accept=".csv,.xlsx" required />
                         <button>Importēt un pārbaudīt apmaksu</button>
                     </form>
-                    <small>Izraksta kolonnām jāietver datums un summa. Vēlamās papildu kolonnas: maksātājs, maksājuma mērķis, transakcijas ID. Ja valūta nav norādīta, summas tiek uzskatītas par EUR. Citas valūtas nav atbalstītas.</small>
                 </section>
                 <section className="panel">
                     <h2>Rēķini</h2>
