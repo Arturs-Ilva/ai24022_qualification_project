@@ -47,3 +47,16 @@ test("Bankas XLSX imports", async () => {
     assert.equal(rows[0].amount, 150);
     assert.equal(rows[0].date, "2026-11-20");
 });
+test("CSV quoted fields and calendar dates", () => {
+    const [row] = parseCsv('number,customer,amount,due_date\nR-1,"SIA, ""Test""",10,2024-02-29');
+    assert.equal(row.customer, 'SIA, "Test"');
+    assert.throws(() => parseCsv('number,customer,amount,due_date\nR-1,Test,10,2026-02-30'));
+    assert.throws(() => parseCsv('number,customer,amount,due_date\nR-1,"Test,10,2026-01-01'));
+    assert.throws(() => parseAmount('0.001'));
+});
+test("Bank calendar date validation", async () => {
+    const file = new File(['Date;Amount;Purpose\n2026-02-30;10;R-1\n29.02.2024;20;R-2'], 'dates.csv');
+    const rows = await readBankStatement(file);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].date, '2024-02-29');
+});

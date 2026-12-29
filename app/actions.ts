@@ -2,8 +2,8 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { getDb } from "@/lib/supabase";
-import { parseAmount, parseCsv, validStatus } from "@/lib/invoices";
-import { readBankStatement, invoiceNumberMatches } from "@/lib/bank";
+import { parseAmount, parseCsv, validStatus, validDate } from "@/lib/invoices";
+import { readBankStatement } from "@/lib/bank";
 function go(message: string): never {
     redirect("/dashboard?message=" + encodeURIComponent(message));
 }
@@ -29,7 +29,9 @@ export async function signUp(form: FormData) {
 }
 export async function signOut() {
     const db = await getDb();
-    await db.auth.signOut();
+    const { error } = await db.auth.signOut();
+    if (error)
+        go("Neizdevās izrakstīties: " + error.message);
     redirect("/");
 }
 async function currentUser() {
@@ -56,7 +58,7 @@ export async function addInvoice(form: FormData) {
     const number = String(form.get("number") || "").trim();
     const customer = String(form.get("customer") || "").trim();
     const due_date = String(form.get("due_date") || "");
-    if (!number || !customer || !/^\d{4}-\d{2}-\d{2}$/.test(due_date))
+    if (!number || !customer || !validDate(due_date))
         go("Aizpildi rēķina laukus.");
     let amount: number;
     try {
@@ -79,17 +81,21 @@ export async function changeStatus(form: FormData) {
     const status = String(form.get("status") || "");
     if (!validStatus(status))
         go("Nepareizs statuss.");
-    const { error } = await db.from("invoices").update({ status }).eq("id", id).eq("owner_id", user.id);
+    const { data, error } = await db.from("invoices").update({ status }).eq("id", id).eq("owner_id", user.id).select("id");
     if (error)
-        go("Statusu neizdevās saglabāt.");
+        go("Statusu neizdevās saglabāt: " + error.message);
+    if (!data?.length)
+        go("Rēķins nav atrasts.");
     revalidatePath("/dashboard");
     redirect("/dashboard");
 }
 export async function deleteInvoice(form: FormData) {
     const { db, user } = await currentUser();
-    const { error } = await db.from("invoices").delete().eq("id", String(form.get("id") || "")).eq("owner_id", user.id);
+    const { data, error } = await db.from("invoices").delete().eq("id", String(form.get("id") || "")).eq("owner_id", user.id).select("id");
     if (error)
         go("Rēķinu neizdevās izdzēst.");
+    if (!data?.length)
+        go("Rēķins nav atrasts.");
     revalidatePath("/dashboard");
     redirect("/dashboard");
 }
@@ -121,7 +127,9 @@ export async function importCsv(form: FormData) {
 export async function importBankStatement(form: FormData) {
     const { db, user } = await currentUser();
     const companyId = String(form.get("company_id") || "");
-    const { data: company } = await db.from("companies").select("id").eq("id", companyId).eq("owner_id", user.id).single();
+    const { data: company, error: companyError } = await db.from("companies").select("id").eq("id", companyId).eq("owner_id", user.id).maybeSingle();
+    if (companyError)
+        go("Neizdevās ielādēt uzņēmumu.");
     if (!company)
         go("Uzņēmums nav atrasts.");
     const file = form.get("file");
@@ -134,57 +142,9 @@ export async function importBankStatement(form: FormData) {
     catch (error) {
         go(error instanceof Error ? error.message : "Failu neizdevās nolasīt.");
     }
-    const { data: invoices, error: invoiceError } = await db.from("invoices")
-        .select("id,number,amount,status").eq("company_id", companyId).eq("owner_id", user.id);
-    if (invoiceError || !invoices)
-        go("Neizdevās ielādēt rēķinus.");
-    const { data: existing, error: paymentError } = await db.from("bank_payments")
-        .select("fingerprint,invoice_id,amount").eq("company_id", companyId).eq("owner_id", user.id);
-    if (paymentError?.code === "42P01" || paymentError?.code === "PGRST205") {
-        go("Maksājumu tabula nav pieejama. Pārbaudi, vai datubāzē izpildīts bank-import.sql.");
-    }
-    if (paymentError || !existing)
-        go("Neizdevās ielādēt maksājumus.");
-    const known = new Set(existing.map(x => x.fingerprint));
-    const newPayments = payments.filter(x => {
-        if (known.has(x.fingerprint))
-            return false;
-        known.add(x.fingerprint);
-        return true;
-    });
-    let matched = 0;
-    const records = newPayments.map(payment => {
-        const candidates = invoices.filter(invoice => invoiceNumberMatches(payment.purpose, invoice.number));
-        const invoiceId = candidates.length === 1 ? candidates[0].id : null;
-        if (invoiceId)
-            matched++;
-        return {
-            company_id: companyId, owner_id: user.id, payment_date: payment.date,
-            payer: payment.payer, purpose: payment.purpose, amount: payment.amount,
-            reference: payment.reference, fingerprint: payment.fingerprint, invoice_id: invoiceId,
-        };
-    });
-    if (records.length) {
-        const { error } = await db.from("bank_payments").insert(records);
-        if (error)
-            go("Bankas izraksta imports neizdevās: " + error.message);
-    }
-    const totals = new Map<string, number>();
-    for (const payment of [...existing, ...records]) {
-        if (payment.invoice_id)
-            totals.set(payment.invoice_id, (totals.get(payment.invoice_id) || 0) + Number(payment.amount));
-    }
-    for (const invoice of invoices) {
-        if (!totals.has(invoice.id))
-            continue;
-        const paid = Math.round((totals.get(invoice.id) || 0) * 100) / 100;
-        const status = paid >= Number(invoice.amount) ? "paid" : paid > 0 ? "partial" : "unpaid";
-        if (invoice.status === "paid" || invoice.status === status)
-            continue;
-        const { error } = await db.from("invoices").update({ status }).eq("id", invoice.id).eq("owner_id", user.id).eq("status", invoice.status);
-        if (error)
-            go("Maksājumi importēti, bet neizdevās atjaunot visus statusus.");
-    }
+    const { data, error } = await db.rpc("import_bank_payments", { target_company: companyId, entries: payments });
+    if (error || !data)
+        go("Bankas izraksta imports neizdevās: " + (error?.message || "Nav rezultāta"));
     revalidatePath("/dashboard");
-    go(`Importēti ${records.length} maksājumi, piesaistīti ${matched} rēķiniem. ${payments.length - records.length} dublikāti izlaisti.`);
+    go(`Importēti ${data.inserted} maksājumi, rēķiniem piesaistīti ${data.matched} maksājumi. ${payments.length - data.inserted} dublikāti izlaisti.`);
 }

@@ -1,11 +1,22 @@
 import { signIn, signUp } from "./actions";
+import { redirect } from "next/navigation";
+import { getDb } from "@/lib/supabase";
+import { firstParam, type QueryValue } from "./query-params";
 export default async function Home({ searchParams }: {
     searchParams: Promise<{
-        error?: string;
-        message?: string;
+        error?: QueryValue;
+        message?: QueryValue;
     }>;
 }) {
-    const p = await searchParams;
+    const db = await getDb({ readOnlyCookies: true });
+    const { data: { user }, error } = await db.auth.getUser();
+    if (user)
+        redirect("/dashboard");
+    const params = await searchParams;
+    const p = {
+        error: firstParam(params.error) || (error && error.name !== "AuthSessionMissingError" ? "Sesiju neizdevās pārbaudīt. Mēģini vēlreiz." : ""),
+        message: firstParam(params.message),
+    };
     return <main className="login">
         <div className="brand">Bill<span>Bay</span></div>
         <h1>Rēķinu uzskaite vienuviet</h1>

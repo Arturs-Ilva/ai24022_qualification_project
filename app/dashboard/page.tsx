@@ -1,6 +1,8 @@
 import { redirect } from "next/navigation";
 import { getDb } from "@/lib/supabase";
 import { addInvoice, changeStatus, createCompany, deleteInvoice, importCsv, importBankStatement, signOut } from "../actions";
+import { firstParam, type QueryValue } from "../query-params";
+import { loadAllRows } from "./load-rows";
 type Invoice = {
     id: string;
     number: string;
@@ -11,26 +13,43 @@ type Invoice = {
 };
 export default async function Dashboard({ searchParams }: {
     searchParams: Promise<{
-        message?: string;
-        q?: string;
-        status?: string;
+        message?: QueryValue;
+        q?: QueryValue;
+        status?: QueryValue;
     }>;
 }) {
-    const db = await getDb();
+    const db = await getDb({ readOnlyCookies: true });
     const { data: { user } } = await db.auth.getUser();
     if (!user)
         redirect("/");
-    const p = await searchParams;
-    const { data: companies } = await db.from("companies").select("id,name").eq("owner_id", user.id).order("created_at");
-    const company = companies?.[0];
+    const params = await searchParams;
+    const p = { message: firstParam(params.message), q: firstParam(params.q), status: firstParam(params.status) };
+    const { data: company, error: companyError } = await db.from("companies").select("id,name").eq("owner_id", user.id).maybeSingle();
     let invoices: Invoice[] = [];
-    if (company) {
-        const { data } = await db.from("invoices").select("id,number,customer,amount,due_date,status")
-            .eq("company_id", company.id).order("created_at", { ascending: false });
-        invoices = data || [];
+    let balances: { invoice_id: string; paid: number }[] = [];
+    let invoiceLoadError = false;
+    let balanceError = false;
+    if (company && !companyError) {
+        const [invoiceResult, balanceResult] = await Promise.allSettled([
+            loadAllRows<Invoice>((from, to) => db.from("invoices")
+                .select("id,number,customer,amount,due_date,status", { count: "exact" })
+                .eq("company_id", company.id).eq("owner_id", user.id)
+                .order("created_at", { ascending: false }).order("id", { ascending: false }).range(from, to), row => row.id),
+            loadAllRows<{ invoice_id: string; paid: number }>((from, to) => db.rpc("invoice_payment_totals", { target_company: company.id }, { count: "exact" })
+                .order("invoice_id").range(from, to), row => row.invoice_id),
+        ]);
+        invoiceLoadError = invoiceResult.status === "rejected";
+        balanceError = balanceResult.status === "rejected";
+        if (invoiceResult.status === "fulfilled")
+            invoices = invoiceResult.value;
+        if (balanceResult.status === "fulfilled")
+            balances = balanceResult.value;
     }
     const total = invoices.reduce((sum, x) => sum + Number(x.amount), 0);
-    const unpaid = invoices.filter(x => x.status !== "paid").reduce((sum, x) => sum + Number(x.amount), 0);
+    const totals = new Map<string, number>(balances.map(x => [x.invoice_id, Number(x.paid)]));
+    const unpaid = invoices.reduce((sum, x) => sum + (totals.has(x.id)
+        ? Math.max(0, Math.round(Number(x.amount) * 100) - Math.round(totals.get(x.id)! * 100))
+        : x.status === "paid" ? 0 : Math.round(Number(x.amount) * 100)), 0) / 100;
     const filtered = invoices.filter(x => (!p.status || x.status === p.status) &&
         (!p.q || (x.number + " " + x.customer).toLowerCase().includes(p.q.toLowerCase())));
     return <div className="app">
@@ -52,13 +71,16 @@ export default async function Dashboard({ searchParams }: {
                     </p>
                 </div>
                 <span className="tag">
-                    {company?.name || "Nav uzņēmuma"}
+                    {companyError ? "Nav pieejams" : company?.name || "Nav uzņēmuma"}
                 </span>
             </header>
+            {companyError && <div className="notice">Neizdevās ielādēt uzņēmumu. Pārlādē lapu.</div>}
+            {invoiceLoadError && <div className="notice">Neizdevās pilnībā ielādēt rēķinus. Pārlādē lapu.</div>}
+            {balanceError && <div className="notice">Neizdevās pilnībā ielādēt maksājumu kopsummas. Pārlādē lapu.</div>}
             {p.message && <div className="notice">
                 {p.message}
             </div>}
-            {!company ? <section className="panel">
+            {companyError ? null : !company ? <section className="panel">
                 <h2>Izveido uzņēmumu</h2>
                 <form action={createCompany} className="row">
                     <input name="name" placeholder="Uzņēmuma nosaukums" required />
@@ -69,16 +91,16 @@ export default async function Dashboard({ searchParams }: {
                     <div className="panel">
                         <small>Rēķini kopā</small>
                         <strong>
-                            {invoices.length}
+                            {invoiceLoadError ? "Nav pieejams" : invoices.length}
                         </strong>
                     </div>
                     <div className="panel">
                         <small>Kopējā summa</small>
-                        <strong>{total.toFixed(2)} €</strong>
+                        <strong>{invoiceLoadError ? "Nav pieejams" : `${total.toFixed(2)} €`}</strong>
                     </div>
                     <div className="panel">
-                        <small>Neapmaksāto rēķinu kopējā summa</small>
-                        <strong>{unpaid.toFixed(2)} €</strong>
+                        <small>Neapmaksātais atlikums pēc pieejamajiem datiem</small>
+                        <strong>{balanceError || invoiceLoadError ? "Nav pieejams" : `${unpaid.toFixed(2)} €`}</strong>
                     </div>
                 </section>
                 <section className="panel">
@@ -103,13 +125,13 @@ export default async function Dashboard({ searchParams }: {
                 </section>
                 <section className="panel">
                     <h2>Bankas izraksta imports</h2>
-                    <p>Importē Citadeles izrakstu CSV vai Excel (.xlsx) formātā. Maksājumi tiek salīdzināti ar rēķinu numuriem maksājuma mērķī.</p>
+                    <p>Importē EUR bankas darījumus CSV vai Excel (.xlsx) formātā. Maksājumi tiek salīdzināti ar rēķinu numuriem maksājuma mērķī.</p>
                     <form action={importBankStatement} className="row">
                         <input type="hidden" name="company_id" value={company.id} />
                         <input type="file" name="file" accept=".csv,.xlsx" required />
                         <button>Importēt un pārbaudīt apmaksu</button>
                     </form>
-                    <small>Izraksta kolonnām jāietver datums un summa. Vēlamās papildu kolonnas: maksātājs, maksājuma mērķis, transakcijas ID.</small>
+                    <small>Izraksta kolonnām jāietver datums un summa. Vēlamās papildu kolonnas: maksātājs, maksājuma mērķis, transakcijas ID. Ja valūta nav norādīta, summas tiek uzskatītas par EUR. Citas valūtas nav atbalstītas.</small>
                 </section>
                 <section className="panel">
                     <h2>Rēķini</h2>
@@ -168,7 +190,7 @@ export default async function Dashboard({ searchParams }: {
                             </tbody>
                         </table>
                     </div>
-                    {!filtered.length && <p>Nav atrasts neviens rēķins.</p>}
+                    {!invoiceLoadError && !filtered.length && <p>Nav atrasts neviens rēķins.</p>}
                 </section>
             </>}
         </main>

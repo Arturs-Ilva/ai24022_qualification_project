@@ -1,6 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
-export async function getDb() {
+export async function getDb({ readOnlyCookies = false } = {}) {
     const store = await cookies();
     return createServerClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!, {
         cookies: {
@@ -9,7 +9,9 @@ export async function getDb() {
                 try {
                     items.forEach(({ name, value, options }) => store.set(name, value, options));
                 }
-                catch {
+                catch (error) {
+                    if (!readOnlyCookies)
+                        throw error;
                 }
             },
         },
